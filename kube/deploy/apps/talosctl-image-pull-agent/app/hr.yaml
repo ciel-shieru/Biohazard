@@ -27,7 +27,7 @@ spec:
           main:
             image: &img
               repository: jank.ing/jjgadgets/talosctl-image-pull-agent
-              tag: 1.14.6@sha256:32fa5bd95ea52708687378bdf7a597b37a3f477a30c18b676ec1efeb68397ca8
+              tag: 1.14.8@sha256:97f9ad3b60eda681be93d90f710deaff21191bbb359ab175460d382b56aa8f7e
             env: &env
               TZ: "${CONFIG_TZ}"
               NODE:

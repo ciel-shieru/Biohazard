@@ -16,8 +16,8 @@ StorageClasses (defined in `storageclass.yaml` + HR values):
 ## democratic-csi (local + NAS)
 
 `kube/deploy/core/storage/democratic-csi/` — two drivers:
-- `local` (local-hostpath, WaitForFirstConsumer, reclaim Delete) — for node-local single-replica PVCs like Postgres data (Crunchy default SC). No expansion support.
-- `local-xfs` (local XFS hostpath, reclaim Delete, expansion supported) — fork of democratic-csi with XFS support (custom image `ghcr.io/jjgadgets/democratic-csi:xfs`).
+- `local` (local-hostpath, WaitForFirstConsumer, reclaim Delete) — for node-local single-replica PVCs. No expansion support. (Legacy Crunchy Postgres default SC.)
+- `local-xfs` (local XFS hostpath, reclaim Delete, expansion supported) — fork of democratic-csi with XFS support (custom image `ghcr.io/jjgadgets/democratic-csi:xfs`). Default SC for CNPG Postgres data + WAL.
 
 ## VolSync (backups)
 
@@ -25,10 +25,16 @@ StorageClasses (defined in `storageclass.yaml` + HR values):
 
 ## StorageClass selection guide
 
-- **Databases (Crunchy Postgres)**: `local` (RWO, node-local, fast) — data is backed up via pgBackRest to R2 + RGW, not VolSync.
+- **Databases (CNPG Postgres)**: `local-xfs` (RWO, node-local, fast) — data + WAL; backed up via barman-cloud to RGW S3 (+ nightly NAS `pg_dump`), not VolSync.
 - **App data needing backups (RWX)**: `file` (CephFS 3-replica) + VolSync — e.g. Home Assistant config, OpenClaw data.
 - **App data needing backups (RWO)**: `block` (RBD 3-replica) + VolSync — e.g. OpenClaw data PVC.
 - **Important mass storage (RWX, retain)**: `file-size-2` (CephFS 2-replica, Retain) — e.g. Immich library.
 - **Non-critical mass storage (RWX)**: `file-ec-2-1` (CephFS erasure-coded) — e.g. thumbnails, transcode, game server files. Cheap, no backup.
 - **Non-critical RWO**: `block-2` (RBD 2-replica) — e.g. OpenClaw misc (Homebrew, Nix, Go cache).
 - **NAS-attached**: mount NFS directly as a pod volume (not a PVC).
+
+## Storage ownership and migrations
+
+- Inspect which controller creates each PVC and which workload mounts it. Prefer one ownership mechanism per claim; do not combine redundant operator-managed and static caches or assume a default claim is selected. Verify prefetch and runtime use the intended claim and that local claims and consumers can schedule on the same node.
+- Choose a StorageClass, access mode, reclaim policy, backup method and capacity from data durability and access requirements. Separate critical data from replaceable caches. Verify volume permissions, backup identity, snapshot compatibility, restore and prune behavior. Reuse the VolSync template and update its image-trigger value when the associated app image changes.
+- Preserve existing claims and user data during upgrades. Inspect format, cache path/revision, application migration, ownership and backup consistency; avoid implicit destructive changes or unnecessary data duplication. Check restart and restore behavior.

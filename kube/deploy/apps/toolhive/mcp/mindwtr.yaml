@@ -1,0 +1,84 @@
+---
+# yaml-language-server: $schema=https://k8s-schemas.home-operations.com/toolhive.stacklok.dev/mcpserver_v1alpha1.json
+apiVersion: toolhive.stacklok.dev/v1alpha1
+kind: MCPServer
+metadata:
+  name: mindwtr
+  namespace: mcp
+spec:
+  image: ghcr.io/jjgadgets/mindwtr-mcp:1.1.15@sha256:18b14071014ad8dd6fc4b70b8fdc3402c5973bb44c6199d2f56c28f63f14ae9e
+  transport: streamable-http
+  mcpPort: 8722
+  groupRef:
+    name: mcp
+  externalAuthConfigRef:
+    name: mindwtr
+  env:
+    - name: MINDWTR_MCP_CLOUD_URL
+      value: "http://mindwtr-cloud.mindwtr.svc.cluster.local"
+  secrets:
+    - name: mindwtr-mcp
+      key: MINDWTR_MCP_CLOUD_TOKEN
+      targetEnvName: MINDWTR_MCP_CLOUD_TOKEN
+    - name: mindwtr-mcp
+      key: MINDWTR_MCP_HTTP_TOKEN
+      targetEnvName: MINDWTR_MCP_HTTP_TOKEN
+  resourceOverrides:
+    proxyDeployment:
+      podTemplateMetadataOverrides:
+        labels:
+          egress.home.arpa/apiserver: allow
+          ingress.internal/toolhive: allow
+  podTemplateSpec:
+    spec:
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: &uid 65532
+        runAsGroup: *uid
+        fsGroup: *uid
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: *uid
+            runAsGroup: *uid
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+            limits:
+              cpu: "4"
+              memory: 150Mi
+          volumeMounts:
+            - name: tmp
+              subPath: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 50Mi
+---
+# yaml-language-server: $schema=https://k8s-schemas.home-operations.com/toolhive.stacklok.dev/mcpexternalauthconfig_v1beta1.json
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPExternalAuthConfig
+metadata:
+  name: mindwtr
+  namespace: mcp
+spec:
+  type: bearerToken
+  bearerToken:
+    tokenSecretRef:
+      name: toolhive-secrets
+      key: MINDWTR_MCP_HTTP_TOKEN

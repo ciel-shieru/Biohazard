@@ -30,7 +30,7 @@ spec:
           app:
             image: &img
               repository: ghcr.io/searxng/searxng
-              tag: latest@sha256:048e613ce4a7ddc35dfb05a0b8ede795a054187b3c3b89518adc37d5e03a8297
+              tag: latest@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e
             env: &env
               TZ: "${CONFIG_TZ}"
               GRANIAN_PORT: &http 8080

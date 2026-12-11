@@ -31,7 +31,7 @@ spec:
           app:
             image: &img
               repository: ghcr.io/home-operations/esphome
-              tag: 2026.10.2@sha256:af1e3b9a8087f25583959be9eec87ef154ec398b407106e50bde05be73f453c7
+              tag: 2026.11.3@sha256:3a0bfe106eeb8a8f2bad1fffa3d4f8d5dea3ae5b8d33ffd18e5ca8e910f73d7d
             env: &env
               TZ: "${CONFIG_TZ}"
               ESPHOME_DASHBOARD_USE_PING: "true"
