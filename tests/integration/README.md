@@ -43,7 +43,7 @@ Run all: `task integration:test` or `tests/integration/run.sh`. Run one: `task i
 
 **Network mode and the image catalog:** k8s-ir needs a connected network mode (`rootless` or `ebpf`) for the offline image catalog. Upstream README: "This requires user namespaces, OverlayFS and one of the two connected network modes", and upstream's own launcher (submodule `build/cluster.py`) always pairs `K8S_IR_IMAGES` with `K8S_IR_NETWORK=rootless`. `isolated` works only WITHOUT a catalog — and without a catalog, containers with `command`/`args` are rejected (422 per `pkg/apiserver/dispatch.sql`), so the canary Deployment cannot apply. Every test therefore attaches the catalog and uses a connected mode.
 
-**CiliumNetworkPolicy handling:** k8s-ir refuses `cilium.io/v2` writes with 403 unless the server runs in eBPF mode. The profile keeps the netpol pair as the eBPF fixture, but tests 02–04 filter `cilium.io/v2` documents out of the rendered stream before apply (the filter asserts it drops exactly the two CNPs and nothing else), and test 06 seeds its git repo without `netpol.yaml`. Test 01 still asserts the pair in the render, and test 05 applies the full render in eBPF mode.
+**CiliumNetworkPolicy handling:** k8s-ir refuses `cilium.io/v2` writes with 403 unless the server runs in eBPF mode. The profile keeps the netpol pair as the eBPF fixture, but tests 02–04 filter `cilium.io/v2` documents out of the rendered stream before apply (the filter asserts it drops exactly the two CNPs and nothing else), and test 06 seeds its git repo without `netpol.yaml`. Test 01 still asserts the pair in the render, and test 05 adds the pair after establishing connectivity in eBPF mode.
 
 - `01-profile-render` — `kustomize build kube/clusters/integration/flux` succeeds; yq assertions on expected kinds, namespaces and values (including the netpol pair). No cluster needed.
 - `02-api-smoke` — fresh cluster in the workload network mode (rootless default); `/readyz`; node `local` exists; apply the profile (without `cilium.io/v2` documents) with `--validate=false`; namespaces and the vars ConfigMap exist. The catalog is attached because k8s-ir rejects container command/args with 422 without it; readiness assertions live in test 03.
@@ -58,10 +58,29 @@ The test copies the integration profile to a disposable Git repository. It takes
 
 1. Flux reconciles the root and child. A client Pod fetches `biohazard/first` through the canary Service.
 2. A Git commit changes only the Secret. Flux substitutes the new value into the page and Pod template. A fresh client must receive `biohazard/second`.
-3. A bad readiness port must fail the child health check for that commit and leave no ready backend.
+3. A bad readiness port must fail the child health check for that commit. The failed Pod must be unready and absent from ready endpoints. If the previous Pod remains a backend, a fresh client must still receive the updated page.
 4. A Git revert must restore readiness and serve `biohazard/second` again.
 
 Note: test 06 serves the seeded repo over loopback HTTP using `git http-backend` (`git-http-server.py`), exactly as upstream `tests/cluster-template/gitops.py` does, because the flux CLI only accepts ssh/http/https source URLs (it rejects `git://` with "scheme not supported"). The helper binds `127.0.0.1` only, serves `/repo.git` only, and holds no credentials.
+
+### Compare with K3s and Cilium
+
+Run this manual test on Linux amd64 with access to KVM, Bazel, Nix and the pinned Mike Farah yq v4 binary on PATH. From the repository root, run both commands after changing fixtures or test code.
+
+```bash
+tests/integration/parity/prepare.sh
+tests/integration/parity/run.sh
+```
+
+Preparation builds the pinned submodule’s comparison disk and Cilium chart. It packages the same BusyBox image, Flux binaries, Biohazard patch and fixtures for both guests. The runner boots two disposable VMs sequentially with two CPUs and 4 GiB each. Both use snapshot disks and have no external network. The harness uses only guest kubeconfigs. Guest logs and JSON results are under `.local/k8s-ir-work/parity/results.*/`.
+
+Each guest runs the Flux lifecycle above. The comparison checks whether the previous Pod UID still serves the updated page during failure and whether the failed Pod UID has an `Unhealthy` readiness probe Event. The comparison exits nonzero on any difference, even when both individual scenarios finish successfully.
+
+With k8s-ir pinned at `90e898c5`, expect the strict comparison to fail on two differences. K3s retained the previous healthy Pod and reported the failed readiness probe as an Event. k8s-ir had no ready endpoint during the failed rollout and emitted no corresponding warning. Both recovered on revert. Keep these differences visible when testing a new pin.
+
+After recovery, both guests run the same ingress checks as test 05. A client without the required label must reach the Service before policy installation. With both policies applied, labeled clients must succeed before and after the unlabeled client sees three consecutive transport denials. Removing the policies must restore access. A generic Pod failure cannot satisfy the denial check.
+
+The offline K3s guest runs v1.34.1+k3s1 with Cilium 1.20.6 and kube-proxy replacement. It has no CoreDNS, so both guests use the Service ClusterIP. This exercises the canary ingress policy. It does not check DNS egress, the complete production policy set or multi-node routing.
 
 ## Version pins
 

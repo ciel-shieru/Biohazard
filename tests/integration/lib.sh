@@ -287,7 +287,10 @@ wait_canary_ready() {
   while ((i < timeout * 10)); do # poll every 100ms
     ready_replicas="$(k -n canary get deployment canary -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)" # ready count
     replicas="$(k -n canary get deployment canary -o jsonpath='{.spec.replicas}' 2>/dev/null || true)" # desired count
-    pod_ready="$(k -n canary get pods -l app=canary -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" # pod condition
+    # A rolling update can leave a terminating, unready Pod first in the list.
+    pod_ready="$(k -n canary get pods -l app=canary -o json 2>/dev/null |
+      yq -r '.items[] | select(.metadata.deletionTimestamp == null) |
+        .status.conditions[] | select(.type == "Ready") | .status' || true)"
     if [[ "$ready_replicas" == "1" && "$replicas" == "1" && "$pod_ready" == "True" ]]; then
       return 0 # workload ready
     fi

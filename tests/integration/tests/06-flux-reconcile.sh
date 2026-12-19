@@ -46,17 +46,6 @@ cleanup() {
   [[ -z "$HTTP_SERVER_PID" ]] || kill "$HTTP_SERVER_PID" 2>/dev/null || true # stop the git server
   server_stop # stop the mock API
 }
-trap cleanup EXIT # always tear down
-
-need kubectl # the mock API is exercised through kubectl
-need git # the source repo is a local git repository
-need python3 # serves the repo over loopback git http-backend
-need yq # parses the GHCR token JSON
-ensure_build # the server binary must exist
-ensure_catalog # the profile workload needs the catalog
-
-server_start "$(network_for_workload)" 1 # rootless by default; K8S_IR_NETWORK overrides
-
 FLUX_BIN_DIR="$WORK_DIR/flux-bin" # pinned controller and CLI binaries
 mkdir -p "$FLUX_BIN_DIR" # binary dir
 
@@ -82,6 +71,24 @@ for name in "${CONTROLLER_NAMES[@]}"; do
   chmod +x "$FLUX_BIN_DIR/$name"
   rm -rf "$tmp"
 done
+
+if [[ "${1:-}" == --tools-only ]]; then exit 0; fi
+
+trap cleanup EXIT
+need kubectl
+need git
+need python3
+need yq
+if [[ -n "${BIOHAZARD_VM:-}" ]]; then
+  # Only the offline guest may supply a cluster. Never use a host context.
+  grep -qw "bench=$BIOHAZARD_VM" /proc/cmdline || die "Expected disposable comparison guest"
+  KUBECONFIG_FILE="$KUBECONFIG"
+  mkdir -p "$LOG_DIR" "$DUMP_DIR"
+else
+  ensure_build
+  ensure_catalog
+  server_start "$(network_for_workload)" 1
+fi
 
 export KUBECONFIG="$KUBECONFIG_FILE" # controllers read the kubeconfig env var
 export RUNTIME_NAMESPACE="flux-system" # matches the upstream controller setup
@@ -192,8 +199,14 @@ wait_sync() {
 
 check_page() {
   local stage="$1" version="$2" client="check-$1" body
-  wait_canary_ready 60
-  CLIENT="$client" yq '.metadata.name = strenv(CLIENT)' "$HARNESS_DIR/fixtures/routing-client.yaml" |
+  if [[ "$stage" != broken ]]; then wait_canary_ready 60; fi
+  local address=canary
+  if [[ -n "${BIOHAZARD_VM:-}" ]]; then
+    # The offline reference VM has no CoreDNS.
+    address="$(k -n canary get service canary -o jsonpath='{.spec.clusterIP}')"
+  fi
+  CLIENT="$client" ADDRESS="$address" yq '.metadata.name = strenv(CLIENT) |
+    .spec.containers[0].command[2] |= sub("http://canary/", "http://" + strenv(ADDRESS) + "/")' "$HARNESS_DIR/fixtures/routing-client.yaml" |
     k create --validate=false -f -
   wait_pod_phase canary "$client" Succeeded 45
   body="$(k -n canary logs "$client")"
@@ -219,18 +232,42 @@ yq -i '(select(.kind == "Secret") | .stringData.CANARY_VERSION) = "second"' "$ro
 publish
 wait_sync integration-system canary True
 check_page update second
+previous="$(k -n canary get endpoints canary -o jsonpath='{.subsets[*].addresses[*].targetRef.uid}')"
+[[ -n "$previous" ]] || die "No ready endpoint after update"
 
 yq -i '.spec.template.spec.containers[0].readinessProbe.httpGet.port = 8081' "$app/deployment.yaml"
 "${repo[@]}" commit -qam 'Break canary readiness'
 publish
 wait_sync integration-system canary False
-[[ "$(k -n canary get pods -l app=canary -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}')" == False ]] ||
-  die "broken canary still ready"
-backends="$(k -n canary get endpoints canary -o jsonpath='{.subsets[*].addresses[*].ip}')"
-[[ -z "$backends" ]] || die "unready canary still serving at $backends"
+# Require the new Pod to be unready. A rolling Deployment may retain its old Pod.
+failed="$(k -n canary get pods -l app=canary -o json | yq -er '
+  .items[] | select(.spec.containers[0].readinessProbe.httpGet.port == 8081) |
+  select(.status.conditions[] | select(.type == "Ready" and .status == "False")) |
+  .metadata.uid')" || die "No unready Pod with the failed probe"
+[[ -n "$failed" ]] || die "Missing UID for failed Pod"
+backends="$(k -n canary get endpoints canary -o jsonpath='{.subsets[*].addresses[*].targetRef.uid}')"
+available=false
+if [[ -n "$backends" ]]; then
+  [[ "$backends" == "$previous" && "$backends" != "$failed" ]] ||
+    die "Unexpected ready endpoint during failed rollout: $backends"
+  check_page broken second
+  available=true
+fi
+# Count only kubelet warnings about this revision's probe, not Flux events.
+warnings="$(k -n canary get events -o json | FAILED="$failed" yq -r '
+  .items[] | select(.involvedObject.uid == strenv(FAILED) and .reason == "Unhealthy") |
+  select(.message | contains("Readiness probe failed")) | .metadata.name')"
+warning=false
+if [[ -n "$warnings" ]]; then warning=true; fi
+log "Previous Pod serving during failed rollout: $available, readiness warning: $warning"
 
 "${repo[@]}" revert --no-edit HEAD
 publish
 wait_sync integration-system canary True
 check_page recovery second
+if [[ -n "${BIOHAZARD_VM:-}" ]]; then
+  source "$HARNESS_DIR/policy-check.sh"
+  check_policy
+  printf 'RESULT {"availableDuringFailure":%s,"readinessWarning":%s}\n' "$available" "$warning"
+fi
 log "06-flux-reconcile passed"
