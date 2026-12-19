@@ -72,6 +72,12 @@ tests/integration/parity/prepare.sh
 tests/integration/parity/run.sh
 ```
 
+To compare a candidate k8s-ir build while keeping the reference stack and fixtures pinned, pass an absolute path to the compatible Linux server binary.
+
+```bash
+BIOHAZARD_SERVER=/path/to/k8s-ir/bazel-bin/k8s-ir tests/integration/parity/run.sh
+```
+
 Preparation builds the pinned submodule’s comparison disk and Cilium chart. It packages the same BusyBox image, Flux binaries, Biohazard patch and fixtures for both guests. The runner boots two disposable VMs sequentially with two CPUs and 4 GiB each. Both use snapshot disks and have no external network. The harness uses only guest kubeconfigs. Guest logs and JSON results are under `.local/k8s-ir-work/parity/results.*/`.
 
 Each guest runs the Flux lifecycle above. The comparison checks whether the previous Pod UID still serves the updated page during failure and whether the failed Pod UID has an `Unhealthy` readiness probe Event. The comparison exits nonzero on any difference, even when both individual scenarios finish successfully.

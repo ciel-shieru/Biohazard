@@ -29,4 +29,4 @@ mv /canary.tar /var/lib/rancher/k3s/agent/images/' \
   "$SUBMODULE_DIR/$bench/guest.sh" >"$bench/guest.sh"
 bash "$SUBMODULE_DIR/$bench/vm.sh" "$external/+network_vm+net_vm/vm.env" \
   "$assets/base.ext4" "$assets/install.yaml" "$out/payload.tar" \
-  "$SUBMODULE_DIR/bazel-bin/k8s-ir" "$busybox/bin/busybox"
+  "${BIOHAZARD_SERVER:-$SUBMODULE_DIR/bazel-bin/k8s-ir}" "$busybox/bin/busybox"
