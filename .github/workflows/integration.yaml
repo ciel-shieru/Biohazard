@@ -6,6 +6,7 @@ on:
     branches: ["main"]
     paths:
       - "kube/clusters/integration/**"
+      - "kube/clusters/biohazard/flux/flux-repo.yaml"
       - "tests/integration/**"
       - ".taskfiles/integration/**"
       - "Taskfile.dist.yaml"
@@ -94,7 +95,9 @@ jobs:
           echo "knob=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo unreadable)" # resulting value
           timeout 5 unshare -Urn true && echo userns_net_probe=ok || echo userns_net_probe=BLOCKED # informational probe
       - name: Run integration tests
-        run: tests/integration/run.sh # stretch tests skip when their capability env is unset
+        env:
+          K8S_IR_HAVE_FLUX: "1"
+        run: tests/integration/run.sh # Only the privileged eBPF test needs a dedicated VM.
       - name: Upload failure artifacts # logs and API dumps only; no kubeconfig or token material
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

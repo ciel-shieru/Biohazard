@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test 06: guarded Flux reconcile; Kustomization-only, no Helm (upstream gitops pattern).
+# Test 06: reconcile the Biohazard substitution patch through a rollout and Git revert.
 # The seeded repo excludes cilium.io/v2 documents: k8s-ir refuses them outside eBPF mode.
 # The repo is served over loopback http:// because the flux CLI rejects git:// URLs.
 set -euo pipefail
@@ -13,7 +13,7 @@ fi
 
 FLUX_VERSION="2.10.2" # matches the repo mise pin
 FLUX_SHA256="bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544" # upstream pin, linux amd64
-CURL_RETRY=(--retry 10 --retry-delay 2) # retry transient download failures
+CURL_RETRY=(--location --retry 10 --retry-delay 2) # retry transient download failures
 # Controller executable layers match flux install --export v2.10.2 (upstream MODULE.bazel).
 CONTROLLER_NAMES=(source-controller source-watcher kustomize-controller helm-controller) # upstream order
 CONTROLLER_PIDS=() # running controller processes
@@ -34,6 +34,9 @@ controller_sha256() {
 cleanup() {
   local status=$? # test exit status
   if ((status != 0)); then
+    if [[ -n "$HTTP_SERVER_PID" ]]; then
+      k get kustomizations -A -o yaml >"$DUMP_DIR/flux-kustomizations.yaml" || true
+    fi
     dump_state || true # keep state for artifacts
   fi
   local pid # controller pid
@@ -101,7 +104,11 @@ start_controller() {
   if [[ "$name" == source-* ]]; then # source controllers keep artifacts
     mkdir -p "$WORK_DIR/flux/$name" # storage dir
     local port # loopback storage endpoint
-    port="$(free_port 21000 21999)"
+    if [[ "$name" == source-controller ]]; then
+      port="$(free_port 21000 21499)"
+    else
+      port="$(free_port 21500 21999)"
+    fi
     args+=("--storage-path=$WORK_DIR/flux/$name" "--storage-addr=127.0.0.1:$port" "--storage-adv-addr=127.0.0.1:$port")
   fi
   if [[ "$name" == "kustomize-controller" || "$name" == "helm-controller" ]]; then # upstream feature gate
@@ -122,6 +129,15 @@ cp -R "$PROFILE_DIR" "$git_dir/work/integration" # seed from the profile
 rm "$git_dir/work/integration/apps/canary/netpol.yaml" # k8s-ir refuses cilium.io/v2 writes here
 awk '!/- netpol\.yaml$/ { print }' "$git_dir/work/integration/apps/canary/kustomization.yaml" >"$git_dir/work/integration/apps/canary/kustomization.yaml.tmp" # drop the resource line
 mv "$git_dir/work/integration/apps/canary/kustomization.yaml.tmp" "$git_dir/work/integration/apps/canary/kustomization.yaml" # keep the edit
+# Apply the real global substitution patch to a child with disposable namespace-local vars.
+root="$git_dir/work/integration/flux"
+app="$git_dir/work/integration/apps/canary"
+cp "$HARNESS_DIR/fixtures/flux-canary.yaml" "$root/canary.yaml"
+yq -i '.resources = ["../config", "canary.yaml"]' "$root/kustomization.yaml"
+# Changing the template annotation rolls the Pod so the mounted page is fresh.
+yq -i '.spec.template.metadata.annotations.version = "${CANARY_VERSION}"' "$app/deployment.yaml"
+yq -i '.data."index.html" += "${CLUSTER_NAME}/${CANARY_VERSION}"' "$app/configmap.yaml"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git -C "$git_dir/work" init --quiet --initial-branch=main # branch main
 git -C "$git_dir/work" add -A
 git -C "$git_dir/work" -c user.name=Integration -c user.email=integration@example.test commit --quiet -m "seed integration profile" # local identity only
@@ -148,33 +164,73 @@ git ls-remote "http://127.0.0.1:$http_port/repo.git" >/dev/null || die "git http
 source_yaml="$("$FLUX_BIN_DIR/flux" create source git flux-system --url="http://127.0.0.1:$http_port/repo.git" --branch=main --export)" # GitRepository
 # Add the upstream timeout so a bad fetch fails fast instead of waiting for the default.
 source_yaml="$(printf '%s\n' "$source_yaml" | awk '!done && $0 == "spec:" { print; print "  timeout: 15s"; done=1; next } { print }')" # timeout 15s
-ks_yaml="$("$FLUX_BIN_DIR/flux" create ks flux-system --export --prune --source=Git/flux-system --path=integration/flux)" # root Kustomization
-printf '%s\n---\n%s\n' "$source_yaml" "$ks_yaml" | k create --validate=false -f - # apply both
+ks_yaml="$("$FLUX_BIN_DIR/flux" create ks flux-system --export --prune --source=GitRepository/flux-system --path=integration/flux)" # root Kustomization
+patch="$(yq -e -o=json -I=0 'select(.metadata.name == "0-biohazard-config") |
+  .spec.patches[] | select(.target.labelSelector == "substitution.flux.home.arpa/disabled notin (true)")' \
+  "$REPO_ROOT/kube/clusters/biohazard/flux/flux-repo.yaml")"
+ks_yaml="$(PATCH="$patch" yq '.spec.patches = [env(PATCH)]' <<<"$ks_yaml")"
+printf '%s\n---\n%s\n' "$source_yaml" "$ks_yaml" | k create --validate=false -f -
 
-# Wait for the root Kustomization to report the seeded revision.
-i=0 # poll counter
-ready="" # Ready condition status
-last="" # lastAppliedRevision
-while ((i < 1200)); do # 120s deadline
-  sleep 0.1
-  i=$((i + 1))
-  ready="$(k -n flux-system get kustomization flux-system -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" # Ready status
-  last="$(k -n flux-system get kustomization flux-system -o jsonpath='{.status.lastAppliedRevision}' 2>/dev/null || true)" # applied revision
-  if [[ "$ready" == "True" && "$last" == "$rev" ]]; then
-    break # reconciled
-  fi
-  for pid in "${CONTROLLER_PIDS[@]}"; do # controller liveness check
-    kill -0 "$pid" 2>/dev/null || die "a Flux controller exited early; see $LOG_DIR" # crash detection
+wait_sync() {
+  local pid namespace="$1" name="$2" expected="$3" status="" deadline=$((SECONDS + 100))
+  while ((SECONDS < deadline)); do
+    for pid in "${CONTROLLER_PIDS[@]}"; do
+      kill -0 "$pid" 2>/dev/null || die "Flux controller exited early; see $LOG_DIR"
+    done
+    status="$(k -n "$namespace" get kustomization "$name" --ignore-not-found \
+      -o jsonpath='{.status.lastAttemptedRevision}{" "}{.status.conditions[?(@.type=="Ready")].status}{" "}{.status.lastAppliedRevision}')" || return 1
+    if [[ "$expected" == True && "$status" == "$rev True $rev" ]] ||
+       [[ "$expected" == False && "$status" == "$rev False "* ]]; then
+      log "$name at $rev Ready=$expected"
+      return
+    fi
+    sleep 1
   done
-done
-if [[ "$ready" != "True" || "$last" != "$rev" ]]; then # reconcile failed or timed out
-  for name in "${CONTROLLER_NAMES[@]}"; do # show why
-    log "tail of flux-$name.log"
-    tail -n 40 "$LOG_DIR/flux-$name.log" 2>/dev/null || true
-  done
-  die "Kustomization did not reconcile to $rev (last=$last ready=$ready)" # timeout
-fi
+  k -n "$namespace" get kustomization "$name" -o yaml >&2
+  die "$name did not reach Ready=$expected at $rev (got $status)"
+}
 
-k get namespace canary # Flux applied the profile
+check_page() {
+  local stage="$1" version="$2" client="check-$1" body
+  wait_canary_ready 60
+  CLIENT="$client" yq '.metadata.name = strenv(CLIENT)' "$HARNESS_DIR/fixtures/routing-client.yaml" |
+    k create --validate=false -f -
+  wait_pod_phase canary "$client" Succeeded 45
+  body="$(k -n canary logs "$client")"
+  [[ "$body" == *"integration-canary-ok"* && "$body" == *"biohazard/$version"* ]] ||
+    die "$stage returned the wrong page: $body"
+  log "$stage served biohazard/$version"
+}
 
-log "06-flux-reconcile passed" # success
+publish() {
+  git -C "$git_dir/work" push --quiet "$git_dir/repo.git" main
+  rev="main@sha1:$(git -C "$git_dir/work" rev-parse HEAD)"
+  k -n flux-system annotate gitrepository flux-system "reconcile.fluxcd.io/requestedAt=$rev" --overwrite
+  wait_sync flux-system flux-system True
+}
+
+wait_sync flux-system flux-system True
+wait_sync integration-system canary True
+check_page install first
+
+repo=(git -C "$git_dir/work" -c user.name=Integration -c user.email=integration@example.test)
+yq -i '(select(.kind == "Secret") | .stringData.CANARY_VERSION) = "second"' "$root/canary.yaml"
+"${repo[@]}" commit -qam 'Update only the namespace variable'
+publish
+wait_sync integration-system canary True
+check_page update second
+
+yq -i '.spec.template.spec.containers[0].readinessProbe.httpGet.port = 8081' "$app/deployment.yaml"
+"${repo[@]}" commit -qam 'Break canary readiness'
+publish
+wait_sync integration-system canary False
+[[ "$(k -n canary get pods -l app=canary -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}')" == False ]] ||
+  die "broken canary still ready"
+backends="$(k -n canary get endpoints canary -o jsonpath='{.subsets[*].addresses[*].ip}')"
+[[ -z "$backends" ]] || die "unready canary still serving at $backends"
+
+"${repo[@]}" revert --no-edit HEAD
+publish
+wait_sync integration-system canary True
+check_page recovery second
+log "06-flux-reconcile passed"

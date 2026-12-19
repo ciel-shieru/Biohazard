@@ -33,7 +33,7 @@ Local Linux VMs where `unshare -Urn` works keep the ordinary non-sudo path, unch
 
 ## Running in GitHub Actions
 
-The [Integration Tests workflow](../../.github/workflows/integration.yaml) runs on PRs touching `kube/clusters/integration/**`, `tests/integration/**`, `.taskfiles/integration/**`, `Taskfile.dist.yaml`, or the workflow itself, plus `workflow_dispatch`. It is fork-safe: zero secrets, `permissions: contents: read`, every action pinned by commit SHA, every downloaded binary checksum-verified. On failure it uploads server logs and kubectl state dumps (kubeconfig/token material is excluded).
+The [Integration Tests workflow](../../.github/workflows/integration.yaml) runs on PRs touching `kube/clusters/biohazard/flux/flux-repo.yaml`, `kube/clusters/integration/**`, `tests/integration/**`, `.taskfiles/integration/**`, `Taskfile.dist.yaml`, or the workflow itself, plus `workflow_dispatch`. It is fork-safe: zero secrets, `permissions: contents: read`, every action pinned by commit SHA, every downloaded binary checksum-verified. On failure it uploads server logs and kubectl state dumps (kubeconfig/token material is excluded).
 
 ## Tests
 
@@ -50,7 +50,16 @@ Run all: `task integration:test` or `tests/integration/run.sh`. Run one: `task i
 - `03-canary-ready` — `rootless` mode with the catalog; apply without `cilium.io/v2`; the canary workload reaches readiness (Deployment `readyReplicas` == `spec.replicas` == 1 plus the Pod `Ready` condition — k8s-ir Deployments expose `Available`, not `Ready`, like upstream Kubernetes); `replicas=1`.
 - `04-service-routing` — the Service ClusterIP routes to the canary through the in-process proxy (a client pod fetches the canary page); negative check: a non-matching selector has no endpoints. Apply without `cilium.io/v2`.
 - `05-netpol-deny` — **guarded stretch test.** Applies the profile's label-based CiliumNetworkPolicy pair and checks a labeled client succeeds while an unlabeled client is denied. Requires eBPF mode: set `K8S_IR_HAVE_EBPF_VM=1` and `K8S_IR_CGROUP` to an empty cgroup v2 subtree on a dedicated privileged VM. Skips cleanly otherwise. This is a minimal pair only — upstream `tests/cilium` guards the full Biohazard netpol matrix in QEMU/eBPF mode and is not duplicated here.
-- `06-flux-reconcile` — **guarded stretch test.** Set `K8S_IR_HAVE_FLUX=1` to run. Kustomization-only Flux reconciliation (no Helm): seeds a local bare git repo from the profile (minus `netpol.yaml`, since kustomize-controller would hit the same 403), serves it over loopback HTTP with `git http-backend` (`git-http-server.py`, adapted from upstream `tests/cluster-template/gitops.py`), runs the four Flux v2.10.2 controllers as plain local processes (the pinned controller binary layers come from the submodule's own `MODULE.bazel`), applies CRDs + GitRepository + root Kustomization with `--validate=false`, and asserts the Kustomization reaches Ready with `lastAppliedRevision` equal to the seeded commit. Skips cleanly otherwise.
+- `06-flux-reconcile` runs in CI. To run it locally on Linux, use `K8S_IR_HAVE_FLUX=1 tests/integration/run.sh 06-flux-reconcile`. The first run downloads the pinned Flux CLI and controllers.
+
+### What the Flux test verifies
+
+The test copies the integration profile to a disposable Git repository. It takes the substitution patch from Biohazard’s `0-biohazard-config` in `kube/clusters/biohazard/flux/flux-repo.yaml` and applies it to a child Kustomization in `integration-system`. A synthetic `biohazard-vars` Secret lives in that same namespace. The source is always local. The production GitRepository, credentials, Helm releases and infrastructure are outside this test.
+
+1. Flux reconciles the root and child. A client Pod fetches `biohazard/first` through the canary Service.
+2. A Git commit changes only the Secret. Flux substitutes the new value into the page and Pod template. A fresh client must receive `biohazard/second`.
+3. A bad readiness port must fail the child health check for that commit and leave no ready backend.
+4. A Git revert must restore readiness and serve `biohazard/second` again.
 
 Note: test 06 serves the seeded repo over loopback HTTP using `git http-backend` (`git-http-server.py`), exactly as upstream `tests/cluster-template/gitops.py` does, because the flux CLI only accepts ssh/http/https source URLs (it rejects `git://` with "scheme not supported"). The helper binds `127.0.0.1` only, serves `/repo.git` only, and holds no credentials.
 
@@ -60,7 +69,7 @@ Note: test 06 serves the seeded repo over loopback HTTP using `git http-backend`
 - Bazel: 9.3.2 (submodule `.bazelversion`; do not drift). bazelisk resolves it.
 - Nix: the nixpkgs channel revision available on the runner/VM (`nixos-25.05` in the workflow); Renovate can track it later.
 - kubectl: the harness uses whatever kubectl is on PATH — the repo's mise pin (1.35.4) locally, or kubectl v1.34.1 (sha256 `7721f265e18709862655affba5343e85e1980639395d5754473dafaadcaa69e3`, the upstream pin) in GHA. This skew vs upstream's tested client is documented; revisit in a follow-up ADR if it causes behavior differences.
-- Flux CLI v2.10.2 (sha256 `bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544`) and the four controller binary layers (digests in `tests/integration/tests/06-flux-reconcile.sh`, matching the submodule `MODULE.bazel`) for the guarded reconcile test.
+- Flux CLI v2.10.2 (sha256 `bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544`) and the four controller binary layers (digests in `tests/integration/tests/06-flux-reconcile.sh`, matching the submodule `MODULE.bazel`) for the reconcile test.
 - Canary images: referenced by exact k8s-ir catalog names (`registry.k8s.io/e2e-test-images/busybox:1.37.0-1`); upstream digest-pins them.
 
 ## Security posture
