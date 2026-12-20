@@ -6,6 +6,7 @@ on:
     branches: ["main"]
     paths:
       - "kube/clusters/integration/**"
+      - "kube/clusters/biohazard/flux/flux-repo.yaml"
       - "tests/integration/**"
       - ".taskfiles/integration/**"
       - "Taskfile.dist.yaml"
@@ -25,11 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60 # measured cold build was ~75s to the prepare step; keep generous (ADR-0007)
     env:
-      K8S_IR_SHA: 90e898c51af012d6fd87b6791bc58edf959debe0 # pinned k8s-ir commit; lib.sh cross-checks it
+      K8S_IR_SHA: 2af02961782799163252ca3af11028be8e63850c # pinned k8s-ir commit; lib.sh cross-checks it
       NIXPKGS_REV: ac62194c3917d5f474c1a844b6fd6da2db95077d # pinned 2026-01-02; the nixos-25.05 channel revision at pin time; manual bump like K8S_IR_SHA
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         # submodules stay off here; the step below initializes only the k8s-ir pin
       - name: Initialize k8s-ir submodule # only the pin we need; skips the large k9s source submodule
         run: git submodule update --init tests/integration/k8s-ir # lib.sh asserts the pinned SHA
@@ -94,7 +97,9 @@ jobs:
           echo "knob=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo unreadable)" # resulting value
           timeout 5 unshare -Urn true && echo userns_net_probe=ok || echo userns_net_probe=BLOCKED # informational probe
       - name: Run integration tests
-        run: tests/integration/run.sh # stretch tests skip when their capability env is unset
+        env:
+          K8S_IR_HAVE_FLUX: "1"
+        run: tests/integration/run.sh # Only the privileged eBPF test needs a dedicated VM.
       - name: Upload failure artifacts # logs and API dumps only; no kubeconfig or token material
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

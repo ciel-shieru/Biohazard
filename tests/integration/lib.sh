@@ -8,7 +8,7 @@ SUBMODULE_DIR="$HARNESS_DIR/k8s-ir" # pinned k8s-ir checkout
 PROFILE_DIR="$REPO_ROOT/kube/clusters/integration" # disposable integration profile
 K8S_IR_REPO_URL="https://github.com/whazor/k8s-ir" # upstream clone source
 # Default pin; the Taskfile and workflow pass K8S_IR_SHA and must match this value.
-K8S_IR_PIN="${K8S_IR_SHA:-90e898c51af012d6fd87b6791bc58edf959debe0}" # k8s-ir commit; the repo has no releases
+K8S_IR_PIN="${K8S_IR_SHA:-2af02961782799163252ca3af11028be8e63850c}" # k8s-ir v0.2.0
 WORK_DIR="${K8S_IR_WORK:-$REPO_ROOT/.local/k8s-ir-work}" # scratch dir; gitignored
 if [[ "$WORK_DIR" != /* ]]; then WORK_DIR="$PWD/$WORK_DIR"; fi # oci:prepare requires absolute paths
 LOG_DIR="$WORK_DIR/logs" # server and controller logs
@@ -287,7 +287,10 @@ wait_canary_ready() {
   while ((i < timeout * 10)); do # poll every 100ms
     ready_replicas="$(k -n canary get deployment canary -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)" # ready count
     replicas="$(k -n canary get deployment canary -o jsonpath='{.spec.replicas}' 2>/dev/null || true)" # desired count
-    pod_ready="$(k -n canary get pods -l app=canary -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" # pod condition
+    # A rolling update can leave a terminating, unready Pod first in the list.
+    pod_ready="$(k -n canary get pods -l app=canary -o json 2>/dev/null |
+      yq -r '.items[] | select(.metadata.deletionTimestamp == null) |
+        .status.conditions[] | select(.type == "Ready") | .status' || true)"
     if [[ "$ready_replicas" == "1" && "$replicas" == "1" && "$pod_ready" == "True" ]]; then
       return 0 # workload ready
     fi

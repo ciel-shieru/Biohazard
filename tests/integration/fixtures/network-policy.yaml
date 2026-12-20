@@ -1,0 +1,19 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: canary-ingress
+  namespace: canary
+spec:
+  podSelector:
+    matchLabels:
+      app: canary
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: integration
+      ports:
+        - port: 8080
+          protocol: TCP
