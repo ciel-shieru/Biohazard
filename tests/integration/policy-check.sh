@@ -46,16 +46,21 @@ PROBE
   [[ "$output" == *"policy-result=$expected"* ]] || die "$name missing probe result: $output"
 }
 
-check_policy() {
-  local policy="$PROFILE_DIR/apps/canary/netpol.yaml" ip
+check_ingress() {
+  local kind="$1" policy="$2" ip
   ip="$(k -n canary get service canary -o jsonpath='{.spec.clusterIP}')"
   [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "Expected IPv4 canary ClusterIP, got '$ip'"
-  policy_probe deny baseline allowed "$ip"
+  policy_probe deny "$kind-baseline" allowed "$ip"
   k apply --validate=false -f "$policy"
-  policy_probe allow enforced allowed "$ip"
-  policy_probe deny enforced denied "$ip"
-  policy_probe allow control allowed "$ip"
+  policy_probe allow "$kind-enforced" allowed "$ip"
+  policy_probe deny "$kind-enforced" denied "$ip"
+  policy_probe allow "$kind-control" allowed "$ip"
   k delete --wait=false -f "$policy"
-  policy_probe deny restored allowed "$ip"
-  log "Canary ingress policy check passed"
+  policy_probe deny "$kind-restored" allowed "$ip"
+  log "$kind ingress policy check passed"
+}
+
+check_policy() {
+  check_ingress cilium "$PROFILE_DIR/apps/canary/netpol.yaml"
+  check_ingress kubernetes "$HARNESS_DIR/fixtures/network-policy.yaml"
 }

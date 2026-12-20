@@ -17,3 +17,5 @@ for key, label in fields.items():
     print(f"{label}: k8s-ir={results['ir'][key]} K3s/Cilium={results['cilium'][key]}")
 if results["ir"] != results["cilium"]:
     sys.exit("Biohazard behavior differs between k8s-ir and K3s/Cilium")
+if not all(results["ir"].values()):
+    sys.exit("Both guests must retain the previous backend and emit a readiness warning")

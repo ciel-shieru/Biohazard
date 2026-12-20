@@ -6,9 +6,9 @@ Integration tests against the k8s-ir mock Kubernetes API, per [ADR-0007](../../d
 
 [k8s-ir](https://github.com/whazor/k8s-ir) is a single-node mock Kubernetes API written in LLVM IR, built with Bazel 9.3.2 + Nix. Each run gets a fresh cluster and the API is ready in milliseconds. The server binds loopback only and the anonymous dev API allows any caller who can reach the port — **trusted development and test workloads only** (upstream warning).
 
-## License caveat
+## Upstream release
 
-k8s-ir has **no LICENSE file** and no releases (GitHub reports `license: null`). The dependency is pinned by commit SHA and updated only manually via `task integration:pin SHA=<sha>`; do not redistribute its binaries. The owner directed this usage and signed off on the risk; see ADR-0007 "Risks and Mitigations". Upstream is fast-moving and unlicensed, so upstream-stream failures are expected, not repo regressions.
+The harness builds [k8s-ir v0.2.0](https://github.com/whazor/k8s-ir/releases/tag/v0.2.0) from the pinned submodule. The default license is Apache-2.0. See the [upstream license notes](https://github.com/whazor/k8s-ir/blob/2af02961782799163252ca3af11028be8e63850c/README.md#license) for eBPF and fixture terms.
 
 ## Local runs need an amd64 Linux VM
 
@@ -25,9 +25,9 @@ Local runs are best-effort. GHA is authoritative.
 
 GitHub `ubuntu-latest` (Ubuntu 24.04) sets `kernel.apparmor_restrict_unprivileged_userns=1`, which blocks unprivileged user namespace creation for the non-root `runner` user. k8s-ir's connected network modes need exactly that capability (`network_start`: userns, then `unshare(CLONE_NEWNET)`, then bridge setup).
 
-The Integration Tests workflow flips the knob before the tests: the permanent "Enable unprivileged user namespaces" step runs `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (guarded, non-fatal) and then probes `unshare -Urn`. With the knob off, unprivileged userns+netns work, `network_capable()` succeeds, and the harness takes the **non-sudo** path — the upstream author's exact configuration (a non-root rootless server). The flip is scoped to the ephemeral job VM only. Evidence: fork runs 50522253205 and 50522806406 showed the flip succeeds and a non-root rootless+catalog server creates workloads cleanly; by contrast a **root** server with the catalog returned HTTP 500 on Deployment creation (bare Pods still worked), which is why the unprivileged path is preferred.
+The Integration Tests workflow sets `kernel.apparmor_restrict_unprivileged_userns=0` on the ephemeral runner, then probes `unshare -Urn`. If that succeeds, k8s-ir runs as the unprivileged runner user. Fork runs 50522253205 and 50522806406 used this path with the original pin (`90e898c5`).
 
-The harness still auto-detects the capability before every connected-mode server start: `network_capable()` runs `timeout 5 unshare -Urn true` (the exact op class k8s-ir needs). If it fails and passwordless sudo exists, the server is launched under sudo as a fallback for environments where the knob cannot be flipped; the wrapper records the root server pid in `.local/k8s-ir-work/server.pid` (via `exec`, so the pidfile holds the real server pid), and `server_stop` kills it with `sudo -n kill` (escalating to KILL), so the root server is never orphaned. Set `K8S_IR_SUDO=0` to force the unprivileged path or `K8S_IR_SUDO=1` to force sudo; auto-detection is the default. Isolated mode never uses sudo (it needs no netns). Known sudo-mode limitation: a root server with the catalog 500s on Deployment creation (bare Pods work), so prefer the knob-flip path on GitHub runners.
+If the namespace probe fails and passwordless sudo is available, the harness falls back to running the server under sudo. Set `K8S_IR_SUDO=0` to require an unprivileged server or `K8S_IR_SUDO=1` to force sudo. The original pin returned HTTP 500 on Deployment creation with a root server and the catalog. Prefer the unprivileged path on GitHub runners.
 
 Local Linux VMs where `unshare -Urn` works keep the ordinary non-sudo path, unchanged.
 
@@ -43,13 +43,13 @@ Run all: `task integration:test` or `tests/integration/run.sh`. Run one: `task i
 
 **Network mode and the image catalog:** k8s-ir needs a connected network mode (`rootless` or `ebpf`) for the offline image catalog. Upstream README: "This requires user namespaces, OverlayFS and one of the two connected network modes", and upstream's own launcher (submodule `build/cluster.py`) always pairs `K8S_IR_IMAGES` with `K8S_IR_NETWORK=rootless`. `isolated` works only WITHOUT a catalog — and without a catalog, containers with `command`/`args` are rejected (422 per `pkg/apiserver/dispatch.sql`), so the canary Deployment cannot apply. Every test therefore attaches the catalog and uses a connected mode.
 
-**CiliumNetworkPolicy handling:** k8s-ir refuses `cilium.io/v2` writes with 403 unless the server runs in eBPF mode. The profile keeps the netpol pair as the eBPF fixture, but tests 02–04 filter `cilium.io/v2` documents out of the rendered stream before apply (the filter asserts it drops exactly the two CNPs and nothing else), and test 06 seeds its git repo without `netpol.yaml`. Test 01 still asserts the pair in the render, and test 05 adds the pair after establishing connectivity in eBPF mode.
+**Policy admission** requires eBPF mode for both `cilium.io/v2` and `networking.k8s.io/v1` network policies. Test 01 checks that the profile renders both Cilium policies. Tests 02–05 remove exactly those two policies from the initial apply, and test 06 excludes them from its Git fixture. The [standard NetworkPolicy](fixtures/network-policy.yaml) lives outside the profile so each policy API can be tested independently.
 
 - `01-profile-render` — `kustomize build kube/clusters/integration/flux` succeeds; yq assertions on expected kinds, namespaces and values (including the netpol pair). No cluster needed.
 - `02-api-smoke` — fresh cluster in the workload network mode (rootless default); `/readyz`; node `local` exists; apply the profile (without `cilium.io/v2` documents) with `--validate=false`; namespaces and the vars ConfigMap exist. The catalog is attached because k8s-ir rejects container command/args with 422 without it; readiness assertions live in test 03.
 - `03-canary-ready` — `rootless` mode with the catalog; apply without `cilium.io/v2`; the canary workload reaches readiness (Deployment `readyReplicas` == `spec.replicas` == 1 plus the Pod `Ready` condition — k8s-ir Deployments expose `Available`, not `Ready`, like upstream Kubernetes); `replicas=1`.
 - `04-service-routing` — the Service ClusterIP routes to the canary through the in-process proxy (a client pod fetches the canary page); negative check: a non-matching selector has no endpoints. Apply without `cilium.io/v2`.
-- `05-netpol-deny` — **guarded stretch test.** Applies the profile's label-based CiliumNetworkPolicy pair and checks a labeled client succeeds while an unlabeled client is denied. Requires eBPF mode: set `K8S_IR_HAVE_EBPF_VM=1` and `K8S_IR_CGROUP` to an empty cgroup v2 subtree on a dedicated privileged VM. Skips cleanly otherwise. This is a minimal pair only — upstream `tests/cilium` guards the full Biohazard netpol matrix in QEMU/eBPF mode and is not duplicated here.
+- `05-netpol-deny` tests the profile’s Cilium policies first, then the Kubernetes NetworkPolicy. Both ingress rules allow TCP port 8080 from clients labeled `app.kubernetes.io/part-of=integration` in the canary namespace. Set `K8S_IR_HAVE_EBPF_VM=1` and point `K8S_IR_CGROUP` to an empty cgroup v2 subtree on a dedicated privileged VM. The test skips if either setting is missing.
 - `06-flux-reconcile` runs in CI. To run it locally on Linux, use `K8S_IR_HAVE_FLUX=1 tests/integration/run.sh 06-flux-reconcile`. The first run downloads the pinned Flux CLI and controllers.
 
 ### What the Flux test verifies
@@ -58,7 +58,7 @@ The test copies the integration profile to a disposable Git repository. It takes
 
 1. Flux reconciles the root and child. A client Pod fetches `biohazard/first` through the canary Service.
 2. A Git commit changes only the Secret. Flux substitutes the new value into the page and Pod template. A fresh client must receive `biohazard/second`.
-3. A bad readiness port must fail the child health check for that commit. The failed Pod must be unready and absent from ready endpoints. If the previous Pod remains a backend, a fresh client must still receive the updated page.
+3. A bad readiness port must fail the child health check for that commit. The failed Pod must be unready and have an `Unhealthy` Event for its readiness probe. The previous Pod must remain the only ready endpoint and serve `biohazard/second` to a new client.
 4. A Git revert must restore readiness and serve `biohazard/second` again.
 
 Note: test 06 serves the seeded repo over loopback HTTP using `git http-backend` (`git-http-server.py`), exactly as upstream `tests/cluster-template/gitops.py` does, because the flux CLI only accepts ssh/http/https source URLs (it rejects `git://` with "scheme not supported"). The helper binds `127.0.0.1` only, serves `/repo.git` only, and holds no credentials.
@@ -80,17 +80,17 @@ BIOHAZARD_SERVER=/path/to/k8s-ir/bazel-bin/k8s-ir tests/integration/parity/run.s
 
 Preparation builds the pinned submodule’s comparison disk and Cilium chart. It packages the same BusyBox image, Flux binaries, Biohazard patch and fixtures for both guests. The runner boots two disposable VMs sequentially with two CPUs and 4 GiB each. Both use snapshot disks and have no external network. The harness uses only guest kubeconfigs. Guest logs and JSON results are under `.local/k8s-ir-work/parity/results.*/`.
 
-Each guest runs the Flux lifecycle above. The comparison checks whether the previous Pod UID still serves the updated page during failure and whether the failed Pod UID has an `Unhealthy` readiness probe Event. The comparison exits nonzero on any difference, even when both individual scenarios finish successfully.
+Each guest runs the Flux lifecycle above. The comparison checks whether the previous Pod UID still serves the updated page during failure and whether the failed Pod UID has an `Unhealthy` readiness probe Event. The report compares both guests first, then fails even if both guests agree that a required behavior is absent.
 
-With k8s-ir pinned at `90e898c5`, expect the strict comparison to fail on two differences. K3s retained the previous healthy Pod and reported the failed readiness probe as an Event. k8s-ir had no ready endpoint during the failed rollout and emitted no corresponding warning. Both recovered on revert. Keep these differences visible when testing a new pin.
+The original pin (`90e898c5`) dropped the previous backend and emitted no readiness warning. [The rollout fix](https://github.com/whazor/k8s-ir/commit/605c914149cd6a756889dd6e0bcd034b512c908f) in v0.2.0 should bring both results into line with K3s. Expect `availableDuringFailure` and `readinessWarning` to be `true` in both guests.
 
-After recovery, both guests run the same ingress checks as test 05. A client without the required label must reach the Service before policy installation. With both policies applied, labeled clients must succeed before and after the unlabeled client sees three consecutive transport denials. Removing the policies must restore access. A generic Pod failure cannot satisfy the denial check.
+After recovery, both guests run the same ingress checks as test 05, once for each policy API. Before each installation a client without the required label must reach the Service. Labeled clients must succeed before and after the unlabeled client sees three consecutive transport denials. Removing the policies must restore access. A generic Pod failure cannot satisfy the denial check.
 
 The offline K3s guest runs v1.34.1+k3s1 with Cilium 1.20.6 and kube-proxy replacement. It has no CoreDNS, so both guests use the Service ClusterIP. This exercises the canary ingress policy. It does not check DNS egress, the complete production policy set or multi-node routing.
 
 ## Version pins
 
-- k8s-ir: submodule at `tests/integration/k8s-ir`, pinned SHA `90e898c51af012d6fd87b6791bc58edf959debe0` (2026-12-19). One pin lives in `.taskfiles/integration/Taskfile.dist.yaml` (also exported as `K8S_IR_SHA` by the workflow); `lib.sh` asserts the checkout HEAD equals it and fails otherwise. Bump manually with `task integration:pin SHA=<sha>`.
+- The k8s-ir submodule at `tests/integration/k8s-ir` tracks v0.2.0 at commit `2af02961782799163252ca3af11028be8e63850c`. Run `task integration:pin SHA=<sha>` to update the checkout, Taskfile, workflow and harness default together. The harness checks the checkout against the requested SHA before starting.
 - Bazel: 9.3.2 (submodule `.bazelversion`; do not drift). bazelisk resolves it.
 - Nix: the nixpkgs channel revision available on the runner/VM (`nixos-25.05` in the workflow); Renovate can track it later.
 - kubectl: the harness uses whatever kubectl is on PATH — the repo's mise pin (1.35.4) locally, or kubectl v1.34.1 (sha256 `7721f265e18709862655affba5343e85e1980639395d5754473dafaadcaa69e3`, the upstream pin) in GHA. This skew vs upstream's tested client is documented; revisit in a follow-up ADR if it causes behavior differences.

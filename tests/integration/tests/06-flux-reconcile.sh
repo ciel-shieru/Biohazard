@@ -269,5 +269,7 @@ if [[ -n "${BIOHAZARD_VM:-}" ]]; then
   source "$HARNESS_DIR/policy-check.sh"
   check_policy
   printf 'RESULT {"availableDuringFailure":%s,"readinessWarning":%s}\n' "$available" "$warning"
+else
+  [[ "$available" == true && "$warning" == true ]] || die "Expected the previous backend and a readiness warning during the failed rollout"
 fi
 log "06-flux-reconcile passed"
