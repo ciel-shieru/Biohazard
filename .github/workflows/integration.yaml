@@ -31,6 +31,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         # submodules stay off here; the step below initializes only the k8s-ir pin
       - name: Initialize k8s-ir submodule # only the pin we need; skips the large k9s source submodule
         run: git submodule update --init tests/integration/k8s-ir # lib.sh asserts the pinned SHA
