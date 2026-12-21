@@ -1,0 +1,19 @@
+---
+name: Probe Reusable
+# Trivial reusable workflow: control for reusable mechanics.
+on:
+  workflow_call:
+    inputs:
+      greeting:
+        required: false
+        type: string
+        default: hi
+permissions:
+  contents: read
+jobs:
+  echo:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "$INPUT" probe-reusable ok
+        env:
+          INPUT: ${{ inputs.greeting }}

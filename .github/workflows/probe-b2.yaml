@@ -1,0 +1,14 @@
+---
+name: Probe B2
+# PR workflow calling the trivial reusable: isolates reusable-in-PR from images-build.yaml content.
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/probe-reusable.yaml
+    with:
+      greeting: hello

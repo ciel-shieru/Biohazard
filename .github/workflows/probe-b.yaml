@@ -1,13 +1,12 @@
 ---
-name: Probe Build
-# Temporary probe: validates images-build.yaml loads on GitHub and exercises the dockerfile lane cheaply.
+name: Probe B
+# PR workflow calling images-build.yaml relatively: tests reusable resolution in PR context.
 on:
-  workflow_dispatch:
+  pull_request:
 permissions:
   contents: read
 jobs:
   probe:
-    name: Probe call
     permissions:
       contents: read
       packages: write # reusable workflow permission cap
