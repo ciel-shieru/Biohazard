@@ -1,0 +1,19 @@
+---
+name: Probe Build
+# Temporary probe: validates images-build.yaml loads on GitHub and exercises the dockerfile lane cheaply.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Probe call
+    permissions:
+      contents: read
+      packages: write # reusable workflow permission cap
+    uses: ./.github/workflows/images-build.yaml
+    with:
+      appsToBuild: cinny
+      pushImages: false
+      sendNotifications: false
+      force: false
